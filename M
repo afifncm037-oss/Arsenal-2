@@ -1,0 +1,1770 @@
+local Repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+local Library = loadstring(game:HttpGet(Repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(Repo .. "addons/ThemeManager.lua"))()
+
+-- Services
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local SoundService = game:GetService("SoundService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local StarterGui = game:GetService("StarterGui")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+
+local ARSENAL_PLACE_ID = 286090429
+local OWNER_ID = 3865313123
+local IS_OWNER = (tonumber(LocalPlayer.UserId) == OWNER_ID)
+local OWNER_STATE_FILE = "JayWare_Arsenal_OwnerState.json"
+
+local ScriptUnloaded = false
+local LoaderDone = false
+local HubBuilt = false
+local Connections = {}
+
+-- Sword / UI Sound IDs
+local SWORD_UNSHEATH_ID = "rbxassetid://12222225"
+local SWORD_SLASH_ID = "rbxassetid://12222216"
+local SWORD_LUNGE_ID = "rbxassetid://12222208"
+
+local UISoundsEnabled = true
+local UISoundVolume = 0.45
+local UISoundFolder = nil
+local OpenHubSound = nil
+local CloseHubSound = nil
+local ClickButtonSound = nil
+local HookedButtons = setmetatable({}, { __mode = "k" })
+local CachedHubGui = nil
+local LastHubVisibleState = nil
+
+-- Lock Screen GUI refs
+local LockScreenGui = nil
+local LockTitleLabel = nil
+local LockSubLabel = nil
+
+-- Forward declarations for feature & UI controls
+local Window = nil
+local RefreshOwnerUI = function() end
+local SyncLockAndVisibility = function() end
+local SetHubVisible = function() end
+local toggleESP = function() end
+local toggleLineDrawing = function() end
+local stopCameraLock = function() end
+local setPartModificationState = function() end
+local setTriggerBotState = function() end
+local cleanupLines = function() end
+local clearAllBoxes = function() end
+
+local FeatureNames = {
+	"Enemy Boxes",
+	"Enemy Tracers",
+	"Strafe/bhop",
+	"NoClip(N)",
+	"Aimbot (RCLICK)",
+	"silent aim",
+	"TriggerBot",
+	"Gun Mods"
+}
+
+local OwnerFallbackData = {
+	ScriptLocked = false,
+	BlacklistedUsers = {},
+	ExecutedUsers = {},
+	LockedFeatures = {},
+	FeatureLockReason = "PATCHED / BUG"
+}
+
+local OwnerState = nil
+
+local function CreateDefaultOwnerState()
+	return {
+		ScriptLocked = false,
+		BlacklistedUsers = {},
+		ExecutedUsers = {},
+		LockedFeatures = {},
+		FeatureLockReason = "PATCHED / BUG"
+	}
+end
+
+local function LoadOwnerState()
+	local state = CreateDefaultOwnerState()
+	if typeof(isfile) == "function" and typeof(readfile) == "function" then
+		local okExists, exists = pcall(isfile, OWNER_STATE_FILE)
+		if okExists and exists then
+			local okRead, raw = pcall(readfile, OWNER_STATE_FILE)
+			if okRead and type(raw) == "string" and #raw > 0 then
+				local okDecode, decoded = pcall(function()
+					return HttpService:JSONDecode(raw)
+				end)
+				if okDecode and type(decoded) == "table" then
+					state.ScriptLocked = (decoded.ScriptLocked == true)
+					if type(decoded.FeatureLockReason) == "string" and #decoded.FeatureLockReason > 0 then
+						state.FeatureLockReason = decoded.FeatureLockReason
+					end
+					if type(decoded.BlacklistedUsers) == "table" then
+						for k, v in pairs(decoded.BlacklistedUsers) do
+							if v == true then
+								state.BlacklistedUsers[tostring(k)] = true
+							end
+						end
+					end
+					if type(decoded.ExecutedUsers) == "table" then
+						for k, info in pairs(decoded.ExecutedUsers) do
+							if type(info) == "table" then
+								state.ExecutedUsers[tostring(k)] = {
+									UserId = tonumber(info.UserId) or tonumber(k) or 0,
+									Username = tostring(info.Username or "Unknown"),
+									DisplayName = tostring(info.DisplayName or "Player"),
+									Runs = tonumber(info.Runs) or 1
+								}
+							end
+						end
+					end
+					if type(decoded.LockedFeatures) == "table" then
+						for featName, isLocked in pairs(decoded.LockedFeatures) do
+							if isLocked == true then
+								state.LockedFeatures[tostring(featName)] = true
+							end
+						end
+					end
+					return state
+				end
+			end
+		end
+	end
+
+	state.ScriptLocked = OwnerFallbackData.ScriptLocked
+	state.FeatureLockReason = OwnerFallbackData.FeatureLockReason
+	for k, v in pairs(OwnerFallbackData.BlacklistedUsers) do state.BlacklistedUsers[k] = v end
+	for k, v in pairs(OwnerFallbackData.ExecutedUsers) do
+		state.ExecutedUsers[k] = { UserId = v.UserId, Username = v.Username, DisplayName = v.DisplayName, Runs = v.Runs }
+	end
+	for k, v in pairs(OwnerFallbackData.LockedFeatures) do state.LockedFeatures[k] = v end
+	return state
+end
+
+local function SaveOwnerState(state)
+	if not state then return end
+	local execCopy = {}
+	for k, v in pairs(state.ExecutedUsers or {}) do
+		execCopy[tostring(k)] = {
+			UserId = v.UserId,
+			Username = v.Username,
+			DisplayName = v.DisplayName,
+			Runs = v.Runs
+		}
+	end
+	OwnerFallbackData = {
+		ScriptLocked = (state.ScriptLocked == true),
+		BlacklistedUsers = table.clone(state.BlacklistedUsers or {}),
+		ExecutedUsers = execCopy,
+		LockedFeatures = table.clone(state.LockedFeatures or {}),
+		FeatureLockReason = tostring(state.FeatureLockReason or "PATCHED / BUG")
+	}
+
+	if typeof(writefile) == "function" then
+		local okEnc, encoded = pcall(function()
+			return HttpService:JSONEncode({
+				ScriptLocked = OwnerFallbackData.ScriptLocked,
+				BlacklistedUsers = OwnerFallbackData.BlacklistedUsers,
+				ExecutedUsers = OwnerFallbackData.ExecutedUsers,
+				LockedFeatures = OwnerFallbackData.LockedFeatures,
+				FeatureLockReason = OwnerFallbackData.FeatureLockReason
+			})
+		end)
+		if okEnc and type(encoded) == "string" then
+			pcall(writefile, OWNER_STATE_FILE, encoded)
+		end
+	end
+end
+
+local function IsUserBlacklisted(userId)
+	if tonumber(userId) == OWNER_ID then return false end
+	return OwnerState and OwnerState.BlacklistedUsers[tostring(userId)] == true
+end
+
+local function IsScriptBlockedForUser()
+	if IS_OWNER then return false end
+	if not OwnerState then return false end
+	return (OwnerState.ScriptLocked == true) or IsUserBlacklisted(LocalPlayer.UserId)
+end
+
+local function IsFeatureLocked(featureName)
+	if IS_OWNER then return false end
+	if IsScriptBlockedForUser() then return true end
+	return OwnerState and OwnerState.LockedFeatures[tostring(featureName)] == true
+end
+
+local function NotifyLockedFeature(featureName)
+	local reason = (OwnerState and OwnerState.FeatureLockReason) or "PATCHED / BUG"
+	pcall(function()
+		if Library and typeof(Library.Notify) == "function" then
+			Library:Notify({
+				Title = "Feature Locked (" .. tostring(featureName) .. ")",
+				Content = "This feature is locked by the owner (" .. reason .. ").",
+				Duration = 4
+			})
+		else
+			StarterGui:SetCore("SendNotification", {
+				Title = "Feature Locked",
+				Text = tostring(featureName) .. " is locked (" .. reason .. ")",
+				Duration = 4
+			})
+		end
+	end)
+end
+
+-- ==========================================
+-- LOADER UI & ARSENAL GATE (286090429 ONLY)
+-- ==========================================
+local function GetGuiParent()
+	local target = CoreGui
+	pcall(function()
+		if typeof(gethui) == "function" then
+			local hui = gethui()
+			if hui then target = hui end
+		end
+	end)
+	return target
+end
+
+local LoaderUI = {
+	Gui = nil,
+	Card = nil,
+	GameLabel = nil,
+	StageLabel = nil,
+	StatusLabel = nil,
+	BarFill = nil,
+	Stroke = nil,
+	Lines = {
+		game = "Game: IDENTIFYING GAME...",
+		gate = "Arsenal check: waiting",
+		audio = "UI sounds: waiting",
+		hub = "Obsidian hub: waiting",
+		loops = "Runtime loops: waiting"
+	}
+}
+
+local function RenderLoaderLines()
+	if not LoaderUI.StageLabel then return end
+	local text = table.concat({
+		LoaderUI.Lines.game,
+		LoaderUI.Lines.gate,
+		LoaderUI.Lines.audio,
+		LoaderUI.Lines.hub,
+		LoaderUI.Lines.loops
+	}, "\n")
+	pcall(function()
+		LoaderUI.StageLabel.Text = text
+	end)
+end
+
+local function SetLoaderLine(key, value)
+	if LoaderUI.Lines[key] ~= nil then
+		LoaderUI.Lines[key] = value
+	end
+	RenderLoaderLines()
+end
+
+local function CreateLoaderCard()
+	if LoaderUI.Gui and LoaderUI.Gui.Parent then return LoaderUI end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "JayWareArsenalLoaderGui"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.DisplayOrder = 999999
+	sg.Parent = GetGuiParent()
+
+	local card = Instance.new("Frame")
+	card.Name = "LoaderCard"
+	card.Size = UDim2.new(0, 420, 0, 250)
+	card.Position = UDim2.new(0.5, -210, 0.5, -125)
+	card.BackgroundColor3 = Color3.fromRGB(13, 15, 21)
+	card.BorderSizePixel = 0
+	card.Parent = sg
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = card
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(239, 68, 68)
+	stroke.Thickness = 1.5
+	stroke.Transparency = 0.2
+	stroke.Parent = card
+
+	local topBar = Instance.new("Frame")
+	topBar.Size = UDim2.new(1, 0, 0, 34)
+	topBar.BackgroundColor3 = Color3.fromRGB(20, 23, 32)
+	topBar.BorderSizePixel = 0
+	topBar.Parent = card
+
+	local topCorner = Instance.new("UICorner")
+	topCorner.CornerRadius = UDim.new(0, 10)
+	topCorner.Parent = topBar
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 1, 0)
+	title.Position = UDim2.new(0, 12, 0, 0)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.Code
+	title.TextSize = 13
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextColor3 = Color3.fromRGB(245, 247, 252)
+	title.Text = "JAYWARE // ARSENAL LOADER (286090429)"
+	title.Parent = topBar
+
+	local gameLabel = Instance.new("TextLabel")
+	gameLabel.Size = UDim2.new(1, -24, 0, 18)
+	gameLabel.Position = UDim2.new(0, 12, 0, 40)
+	gameLabel.BackgroundTransparency = 1
+	gameLabel.Font = Enum.Font.GothamBold
+	gameLabel.TextSize = 12
+	gameLabel.TextXAlignment = Enum.TextXAlignment.Left
+	gameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	gameLabel.TextColor3 = Color3.fromRGB(180, 190, 210)
+	gameLabel.Text = "Game: IDENTIFYING GAME..."
+	gameLabel.Parent = card
+
+	local stageLabel = Instance.new("TextLabel")
+	stageLabel.Size = UDim2.new(1, -24, 0, 104)
+	stageLabel.Position = UDim2.new(0, 12, 0, 62)
+	stageLabel.BackgroundColor3 = Color3.fromRGB(17, 20, 28)
+	stageLabel.BorderSizePixel = 0
+	stageLabel.Font = Enum.Font.Code
+	stageLabel.TextSize = 11
+	stageLabel.TextXAlignment = Enum.TextXAlignment.Left
+	stageLabel.TextYAlignment = Enum.TextYAlignment.Top
+	stageLabel.TextColor3 = Color3.fromRGB(210, 218, 232)
+	stageLabel.Parent = card
+
+	local stageCorner = Instance.new("UICorner")
+	stageCorner.CornerRadius = UDim.new(0, 7)
+	stageCorner.Parent = stageLabel
+
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -24, 0, 26)
+	statusLabel.Position = UDim2.new(0, 12, 0, 174)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Font = Enum.Font.GothamBold
+	statusLabel.TextSize = 12
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextWrapped = true
+	statusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+	statusLabel.Text = "Checking game..."
+	statusLabel.Parent = card
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.new(1, -24, 0, 6)
+	track.Position = UDim2.new(0, 12, 1, -16)
+	track.BackgroundColor3 = Color3.fromRGB(28, 32, 44)
+	track.BorderSizePixel = 0
+	track.Parent = card
+
+	local trackCorner = Instance.new("UICorner")
+	trackCorner.CornerRadius = UDim.new(1, 0)
+	trackCorner.Parent = track
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.new(0.05, 0, 1, 0)
+	fill.BackgroundColor3 = Color3.fromRGB(239, 68, 68)
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+
+	local fillCorner = Instance.new("UICorner")
+	fillCorner.CornerRadius = UDim.new(1, 0)
+	fillCorner.Parent = fill
+
+	LoaderUI.Gui = sg
+	LoaderUI.Card = card
+	LoaderUI.GameLabel = gameLabel
+	LoaderUI.StageLabel = stageLabel
+	LoaderUI.StatusLabel = statusLabel
+	LoaderUI.BarFill = fill
+	LoaderUI.Stroke = stroke
+	RenderLoaderLines()
+	return LoaderUI
+end
+
+local function SetLoaderProgress(pct, text, isError)
+	CreateLoaderCard()
+	local clamped = math.clamp(tonumber(pct) or 0, 0, 1)
+	pcall(function()
+		LoaderUI.BarFill.Size = UDim2.new(clamped, 0, 1, 0)
+		if text then LoaderUI.StatusLabel.Text = text end
+		if isError then
+			LoaderUI.StatusLabel.TextColor3 = Color3.fromRGB(255, 82, 82)
+			LoaderUI.BarFill.BackgroundColor3 = Color3.fromRGB(255, 82, 82)
+			LoaderUI.Stroke.Color = Color3.fromRGB(255, 82, 82)
+		else
+			LoaderUI.StatusLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+			LoaderUI.BarFill.BackgroundColor3 = Color3.fromRGB(239, 68, 68)
+			LoaderUI.Stroke.Color = Color3.fromRGB(239, 68, 68)
+		end
+	end)
+	RunService.Heartbeat:Wait()
+end
+
+local function DestroyLoaderCard()
+	pcall(function()
+		if LoaderUI.Gui then
+			LoaderUI.Gui:Destroy()
+			LoaderUI.Gui = nil
+		end
+	end)
+end
+
+local function GetGameTitle()
+	local nameVal = tostring(game.Name or "Unknown Game")
+	pcall(function()
+		local info = MarketplaceService:GetProductInfoAsync(game.PlaceId)
+		if type(info) == "table" and type(info.Name) == "string" and #info.Name > 0 then
+			nameVal = info.Name
+		end
+	end)
+	return nameVal
+end
+
+local function IsArsenalPlace()
+	return tonumber(game.PlaceId) == ARSENAL_PLACE_ID
+end
+
+-- ==========================================
+-- LOCK GUI (SCRIPT IS LOCKED BY THE OWNER)
+-- ==========================================
+local function EnsureLockGui()
+	if LockScreenGui and LockScreenGui.Parent then return LockScreenGui end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "JayWareOwnerLockGui"
+	sg.ResetOnSpawn = false
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	sg.DisplayOrder = 999998
+	sg.Enabled = false
+	sg.Parent = GetGuiParent()
+
+	local card = Instance.new("Frame")
+	card.Name = "LockCard"
+	card.Size = UDim2.new(0, 440, 0, 165)
+	card.Position = UDim2.new(0.5, -220, 0.5, -82)
+	card.BackgroundColor3 = Color3.fromRGB(16, 17, 23)
+	card.BorderSizePixel = 0
+	card.Parent = sg
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = card
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(239, 68, 68)
+	stroke.Thickness = 2
+	stroke.Parent = card
+
+	local badge = Instance.new("TextLabel")
+	badge.Size = UDim2.new(1, -24, 0, 24)
+	badge.Position = UDim2.new(0, 12, 0, 12)
+	badge.BackgroundTransparency = 1
+	badge.Font = Enum.Font.Code
+	badge.TextSize = 12
+	badge.TextColor3 = Color3.fromRGB(255, 110, 110)
+	badge.Text = "JAYWARE // ACCESS BLOCKED"
+	badge.Parent = card
+
+	local mainMsg = Instance.new("TextLabel")
+	mainMsg.Size = UDim2.new(1, -24, 0, 56)
+	mainMsg.Position = UDim2.new(0, 12, 0, 42)
+	mainMsg.BackgroundTransparency = 1
+	mainMsg.Font = Enum.Font.GothamBold
+	mainMsg.TextSize = 17
+	mainMsg.TextWrapped = true
+	mainMsg.TextColor3 = Color3.fromRGB(255, 255, 255)
+	mainMsg.Text = "SCRIPT IS LOCKED BY THE OWNER"
+	mainMsg.Parent = card
+
+	local subMsg = Instance.new("TextLabel")
+	subMsg.Size = UDim2.new(1, -24, 0, 38)
+	subMsg.Position = UDim2.new(0, 12, 1, -48)
+	subMsg.BackgroundTransparency = 1
+	subMsg.Font = Enum.Font.Gotham
+	subMsg.TextSize = 12
+	subMsg.TextWrapped = true
+	subMsg.TextColor3 = Color3.fromRGB(185, 192, 208)
+	subMsg.Text = "This script cannot be opened right now."
+	subMsg.Parent = card
+
+	LockScreenGui = sg
+	LockTitleLabel = mainMsg
+	LockSubLabel = subMsg
+	return sg
+end
+
+-- ==========================================
+-- UI SOUND EFFECTS
+-- ==========================================
+local function MakeSound(name, soundId, volume, pitch)
+	local s = Instance.new("Sound")
+	s.Name = name
+	s.SoundId = soundId
+	s.Volume = volume or 0.45
+	s.PlaybackSpeed = pitch or 1.0
+	s.Parent = UISoundFolder
+	return s
+end
+
+local function SyncSoundVolumes()
+	if not OpenHubSound or not CloseHubSound or not ClickButtonSound then return end
+	local vol = math.clamp(tonumber(UISoundVolume) or 0.45, 0, 2)
+	pcall(function()
+		OpenHubSound.Volume = math.clamp(vol * 1.1, 0, 2)
+		CloseHubSound.Volume = math.clamp(vol * 0.95, 0, 2)
+		ClickButtonSound.Volume = math.clamp(vol * 0.8, 0, 2)
+	end)
+end
+
+local function PlayUISound(soundObj)
+	if ScriptUnloaded or not UISoundsEnabled or not soundObj then return end
+	pcall(function()
+		soundObj.TimePosition = 0
+		soundObj:Play()
+	end)
+end
+
+local function InitUISounds()
+	if UISoundFolder and UISoundFolder.Parent then return end
+	UISoundFolder = Instance.new("Folder")
+	UISoundFolder.Name = "JayWareUISounds"
+	UISoundFolder.Parent = SoundService
+
+	OpenHubSound = MakeSound("OpenHubSound", SWORD_UNSHEATH_ID, 0.5, 1.0)
+	CloseHubSound = MakeSound("CloseHubSound", SWORD_SLASH_ID, 0.45, 1.0)
+	ClickButtonSound = MakeSound("ClickButtonSound", SWORD_LUNGE_ID, 0.35, 1.0)
+	SyncSoundVolumes()
+end
+
+local function BindButtonClickSounds(gui)
+	if not gui then return end
+	local function hookObj(obj)
+		if obj:IsA("GuiButton") and not HookedButtons[obj] then
+			HookedButtons[obj] = true
+			obj.MouseButton1Click:Connect(function()
+				PlayUISound(ClickButtonSound)
+			end)
+		end
+	end
+	for _, desc in ipairs(gui:GetDescendants()) do
+		hookObj(desc)
+	end
+	gui.DescendantAdded:Connect(hookObj)
+end
+
+local function GetObsidianRootGui(forceRefresh)
+	if ScriptUnloaded then return nil end
+	if CachedHubGui and CachedHubGui.Parent and not forceRefresh then
+		return CachedHubGui
+	end
+	local roots = {}
+	pcall(function()
+		if gethui then
+			local hui = gethui()
+			if hui then table.insert(roots, hui) end
+		end
+	end)
+	pcall(function() table.insert(roots, CoreGui) end)
+	pcall(function()
+		if LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui") then
+			table.insert(roots, LocalPlayer.PlayerGui)
+		end
+	end)
+
+	for _, root in ipairs(roots) do
+		for _, child in ipairs(root:GetChildren()) do
+			if child:IsA("ScreenGui") and child.Name ~= "JayWareArsenalLoaderGui" and child.Name ~= "JayWareOwnerLockGui" then
+				for _, desc in ipairs(child:GetDescendants()) do
+					if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and (desc.Text == "JayWare" or desc.Text == "Visuals" or desc.Text == "Aimbot") then
+						CachedHubGui = child
+						BindButtonClickSounds(child)
+						return child
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+SetHubVisible = function(visible)
+	if ScriptUnloaded then return end
+	if not LoaderDone then
+		visible = false
+	elseif IsScriptBlockedForUser() then
+		visible = false
+	end
+
+	local gui = GetObsidianRootGui(true)
+	if not gui then return end
+	pcall(function()
+		gui.Enabled = visible
+		for _, child in ipairs(gui:GetChildren()) do
+			if child:IsA("GuiObject") and child.AbsoluteSize.X > 140 and child.AbsoluteSize.Y > 90 then
+				child.Visible = visible
+			end
+		end
+	end)
+end
+
+local function DisableAllActiveFeaturesForLock()
+	toggleESP(false)
+	toggleLineDrawing(false)
+	stopCameraLock()
+	setPartModificationState(false)
+	setTriggerBotState(false)
+	clearAllBoxes()
+	cleanupLines()
+end
+
+SyncLockAndVisibility = function()
+	if ScriptUnloaded then return end
+	local blocked = IsScriptBlockedForUser()
+	local lockGui = EnsureLockGui()
+
+	if blocked and LoaderDone then
+		DisableAllActiveFeaturesForLock()
+		if LockTitleLabel then
+			LockTitleLabel.Text = "SCRIPT IS LOCKED BY THE OWNER"
+		end
+		if LockSubLabel then
+			if IsUserBlacklisted(LocalPlayer.UserId) then
+				LockSubLabel.Text = "Your account is blacklisted from using this script."
+			else
+				LockSubLabel.Text = "The script is currently locked and cannot be opened."
+			end
+		end
+		lockGui.Enabled = true
+		SetHubVisible(false)
+	else
+		lockGui.Enabled = false
+		if LoaderDone then
+			SetHubVisible(true)
+		else
+			SetHubVisible(false)
+		end
+	end
+end
+
+local function PollHubVisibilitySound()
+	if ScriptUnloaded or not LoaderDone or not HubBuilt then return end
+	if IsScriptBlockedForUser() then
+		SyncLockAndVisibility()
+		return
+	end
+
+	local gui = GetObsidianRootGui(false)
+	if not gui then return end
+
+	local isVisible = gui.Enabled
+	if isVisible then
+		for _, child in ipairs(gui:GetChildren()) do
+			if child:IsA("GuiObject") and child.AbsoluteSize.X > 140 and child.AbsoluteSize.Y > 90 then
+				isVisible = child.Visible
+				break
+			end
+		end
+	end
+
+	if LastHubVisibleState == nil then
+		LastHubVisibleState = isVisible
+	elseif isVisible ~= LastHubVisibleState then
+		LastHubVisibleState = isVisible
+		PlayUISound(isVisible and OpenHubSound or CloseHubSound)
+	end
+end
+
+-- ==========================================
+-- JAYWARE FEATURES (ESP, TRACERS, MOVE, AIM, GUN MODS)
+-- ==========================================
+local espEnabled = false
+local espConnection = nil
+
+local drawLinesEnabled = false
+local lines = {}
+local tracerConnection = nil
+
+local function isEnemyTeam(player)
+	if not LocalPlayer.Team or not player.Team then
+		return player ~= LocalPlayer
+	end
+	return player.Team ~= LocalPlayer.Team
+end
+
+local function createHollowBox()
+	local box = Instance.new("BillboardGui")
+	box.Size = UDim2.new(4, 0, 5, 0)
+	box.AlwaysOnTop = true
+	box.Adornee = nil
+	box.Name = "PlayerBox"
+
+	local borderThickness = 0.05
+
+	local top = Instance.new("Frame")
+	top.Size = UDim2.new(1, 0, borderThickness, 0)
+	top.Position = UDim2.new(0, 0, 0, 0)
+	top.BackgroundColor3 = Color3.new(1, 0, 0)
+	top.BorderSizePixel = 0
+	top.Parent = box
+
+	local bottom = Instance.new("Frame")
+	bottom.Size = UDim2.new(1, 0, borderThickness, 0)
+	bottom.Position = UDim2.new(0, 0, 1 - borderThickness, 0)
+	bottom.BackgroundColor3 = Color3.new(1, 0, 0)
+	bottom.BorderSizePixel = 0
+	bottom.Parent = box
+
+	local left = Instance.new("Frame")
+	left.Size = UDim2.new(borderThickness, 0, 1, 0)
+	left.Position = UDim2.new(0, 0, 0, 0)
+	left.BackgroundColor3 = Color3.new(1, 0, 0)
+	left.BorderSizePixel = 0
+	left.Parent = box
+
+	local right = Instance.new("Frame")
+	right.Size = UDim2.new(borderThickness, 0, 1, 0)
+	right.Position = UDim2.new(1 - borderThickness, 0, 0, 0)
+	right.BackgroundColor3 = Color3.new(1, 0, 0)
+	right.BorderSizePixel = 0
+	right.Parent = box
+
+	return box
+end
+
+clearAllBoxes = function()
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player.Character and player.Character:FindFirstChild("PlayerBox") then
+			player.Character.PlayerBox:Destroy()
+		end
+	end
+end
+
+local function highlightAllPlayers()
+	if ScriptUnloaded or not IsArsenalPlace() or IsFeatureLocked("Enemy Boxes") then
+		clearAllBoxes()
+		return
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and isEnemyTeam(player) then
+			if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+				if not player.Character:FindFirstChild("PlayerBox") then
+					local box = createHollowBox()
+					box.Adornee = player.Character:FindFirstChild("HumanoidRootPart")
+					box.Parent = player.Character
+				end
+			end
+		else
+			if player.Character and player.Character:FindFirstChild("PlayerBox") then
+				player.Character.PlayerBox:Destroy()
+			end
+		end
+	end
+end
+
+toggleESP = function(state)
+	if espConnection then
+		espConnection:Disconnect()
+		espConnection = nil
+	end
+	if state and not ScriptUnloaded and IsArsenalPlace() and not IsFeatureLocked("Enemy Boxes") then
+		espEnabled = true
+		espConnection = RunService.RenderStepped:Connect(highlightAllPlayers)
+	else
+		espEnabled = false
+		clearAllBoxes()
+	end
+end
+
+local function createLine()
+	local line = Drawing.new("Line")
+	line.Visible = true
+	line.Thickness = 3
+	line.Color = Color3.new(1, 0, 0)
+	return line
+end
+
+cleanupLines = function()
+	for _, line in ipairs(lines) do
+		pcall(function()
+			line.Visible = false
+			line:Remove()
+		end)
+	end
+	lines = {}
+end
+
+local function updateLines()
+	if ScriptUnloaded or not IsArsenalPlace() or IsFeatureLocked("Enemy Tracers") then
+		cleanupLines()
+		return
+	end
+	Camera = Workspace.CurrentCamera
+	if not Camera then return end
+
+	for _, line in ipairs(lines) do
+		line.Visible = false
+	end
+
+	local screenCenter = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+	local index = 1
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and isEnemyTeam(player) and player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+			local rootPart = player.Character.HumanoidRootPart
+			local screenPosition, onScreen = Camera:WorldToViewportPoint(rootPart.Position)
+			if onScreen then
+				local line = lines[index] or createLine()
+				line.From = screenCenter
+				line.To = Vector2.new(screenPosition.X, screenPosition.Y)
+				line.Visible = true
+				lines[index] = line
+				index += 1
+			end
+		end
+	end
+
+	for i = index, #lines do
+		lines[i].Visible = false
+	end
+end
+
+toggleLineDrawing = function(state)
+	if tracerConnection then
+		tracerConnection:Disconnect()
+		tracerConnection = nil
+	end
+	if state and not ScriptUnloaded and IsArsenalPlace() and not IsFeatureLocked("Enemy Tracers") then
+		drawLinesEnabled = true
+		tracerConnection = RunService.RenderStepped:Connect(updateLines)
+	else
+		drawLinesEnabled = false
+		cleanupLines()
+	end
+end
+
+-- Strafe / Bhop state
+local bhopActive = false
+local strafeConnInputBegan = nil
+local strafeConnInputEnded = nil
+local strafeConnHeartbeat = nil
+local STRAFE_SPEED = 30
+local AIR_MULTIPLIER = 1.5
+local BHOP_POWER = 40
+local moveKeys = { W = false, A = false, S = false, D = false, Space = false }
+
+local function calculateMoveDirection()
+	local dir = Vector3.zero
+	local cam = Workspace.CurrentCamera
+	if not cam then return dir end
+	local cf = cam.CFrame
+	if moveKeys.W then dir += cf.LookVector end
+	if moveKeys.S then dir -= cf.LookVector end
+	if moveKeys.A then dir -= cf.RightVector end
+	if moveKeys.D then dir += cf.RightVector end
+	local flat = Vector3.new(dir.X, 0, dir.Z)
+	if flat.Magnitude > 0 then
+		return flat.Unit
+	end
+	return Vector3.zero
+end
+
+local function enableStrafeBhop()
+	if IsFeatureLocked("Strafe/bhop") then
+		NotifyLockedFeature("Strafe/bhop")
+		return
+	end
+	if bhopActive then
+		StarterGui:SetCore("SendNotification", {
+			Title = "Movement Script",
+			Text = "Strafe/bhop is already active.",
+			Duration = 3
+		})
+		return
+	end
+	bhopActive = true
+
+	strafeConnInputBegan = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if gameProcessed or ScriptUnloaded then return end
+		if input.KeyCode == Enum.KeyCode.W then moveKeys.W = true
+		elseif input.KeyCode == Enum.KeyCode.A then moveKeys.A = true
+		elseif input.KeyCode == Enum.KeyCode.S then moveKeys.S = true
+		elseif input.KeyCode == Enum.KeyCode.D then moveKeys.D = true
+		elseif input.KeyCode == Enum.KeyCode.Space then moveKeys.Space = true
+		end
+	end)
+
+	strafeConnInputEnded = UserInputService.InputEnded:Connect(function(input)
+		if input.KeyCode == Enum.KeyCode.W then moveKeys.W = false
+		elseif input.KeyCode == Enum.KeyCode.A then moveKeys.A = false
+		elseif input.KeyCode == Enum.KeyCode.S then moveKeys.S = false
+		elseif input.KeyCode == Enum.KeyCode.D then moveKeys.D = false
+		elseif input.KeyCode == Enum.KeyCode.Space then moveKeys.Space = false
+		end
+	end)
+
+	strafeConnHeartbeat = RunService.Heartbeat:Connect(function()
+		if ScriptUnloaded or not IsArsenalPlace() or IsFeatureLocked("Strafe/bhop") then return end
+		local char = LocalPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+		if not char or not root or not humanoid then return end
+
+		local moveDir = calculateMoveDirection()
+		local isInAir = humanoid:GetState() == Enum.HumanoidStateType.Jumping
+			or humanoid:GetState() == Enum.HumanoidStateType.Freefall
+
+		if moveDir.Magnitude > 0 then
+			local speed = STRAFE_SPEED
+			if isInAir then
+				speed *= AIR_MULTIPLIER
+			end
+			local newVel = moveDir * speed
+			root.AssemblyLinearVelocity = Vector3.new(newVel.X, root.AssemblyLinearVelocity.Y, newVel.Z)
+
+			if moveKeys.Space and root.AssemblyLinearVelocity.Y < 1 then
+				root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, BHOP_POWER, root.AssemblyLinearVelocity.Z)
+			end
+		end
+	end)
+
+	StarterGui:SetCore("SendNotification", {
+		Title = "Movement Script Loaded",
+		Text = "Controls: WASD to move, Space to jump",
+		Duration = 5
+	})
+end
+
+-- NoClip(N) state
+local noclipActive = false
+local noclipEnabled = false
+local noclipConnInput = nil
+local noclipConnStepped = nil
+
+local function enableNoClipBind()
+	if IsFeatureLocked("NoClip(N)") then
+		NotifyLockedFeature("NoClip(N)")
+		return
+	end
+	if noclipActive then
+		StarterGui:SetCore("SendNotification", {
+			Title = "NoClip(N)",
+			Text = "NoClip(N) bind is already active.",
+			Duration = 3
+		})
+		return
+	end
+	noclipActive = true
+
+	noclipConnInput = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if not gameProcessed and not ScriptUnloaded and input.KeyCode == Enum.KeyCode.N then
+			if IsFeatureLocked("NoClip(N)") then
+				noclipEnabled = false
+				NotifyLockedFeature("NoClip(N)")
+				return
+			end
+			noclipEnabled = not noclipEnabled
+			print(noclipEnabled and "Noclip enabled" or "Noclip disabled")
+		end
+	end)
+
+	noclipConnStepped = RunService.Stepped:Connect(function()
+		if ScriptUnloaded or not IsArsenalPlace() or IsFeatureLocked("NoClip(N)") then
+			noclipEnabled = false
+			return
+		end
+		local char = LocalPlayer.Character
+		if not char then return end
+		if noclipEnabled then
+			for _, part in ipairs(char:GetDescendants()) do
+				if part:IsA("BasePart") and part.CanCollide then
+					part.CanCollide = false
+				end
+			end
+		end
+	end)
+
+	StarterGui:SetCore("SendNotification", {
+		Title = "NoClip(N) Ready",
+		Text = "Press N to toggle noclip.",
+		Duration = 4
+	})
+end
+
+-- Aimbot state
+local LockedPlayer = nil
+local LastKnownPosition = nil
+local FieldOfView = 40
+local CenterPrioritizationFactor = 0.5
+local AimbotEnabled = false
+
+local function getTargetBodyPart()
+	return (math.random() <= 0.7) and "UpperTorso" or "Head"
+end
+
+stopCameraLock = function()
+	pcall(function() RunService:UnbindFromRenderStep("JayWareLockCamera") end)
+	LockedPlayer = nil
+	LastKnownPosition = nil
+end
+
+local function getClosestEnemyPlayerToCrosshair()
+	Camera = Workspace.CurrentCamera
+	local myChar = LocalPlayer.Character
+	local myHead = myChar and myChar:FindFirstChild("Head")
+	if not Camera or not myHead then return nil end
+
+	local mousePosition = UserInputService:GetMouseLocation()
+	local closestPlayer = nil
+	local closestDistance = math.huge
+	local cameraPosition = Camera.CFrame.Position
+	local cameraForward = Camera.CFrame.LookVector
+	local centerOfScreen = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer and player.Character and isEnemyTeam(player) then
+			local targetBodyPartName = getTargetBodyPart()
+			local bodyPart = player.Character:FindFirstChild(targetBodyPartName)
+			if bodyPart then
+				local screenPosition, onScreen = Camera:WorldToViewportPoint(bodyPart.Position)
+				if onScreen then
+					local toTarget = bodyPart.Position - cameraPosition
+					if toTarget.Magnitude > 1e-4 then
+						local angle = math.acos(math.clamp(cameraForward:Dot(toTarget.Unit), -1, 1)) * (180 / math.pi)
+						if angle <= (FieldOfView / 2) then
+							local screenDist = (Vector2.new(screenPosition.X, screenPosition.Y) - mousePosition).Magnitude
+							local distanceFromCenter = (Vector2.new(screenPosition.X, screenPosition.Y) - centerOfScreen).Magnitude * CenterPrioritizationFactor
+							local distanceToPlayer = (myHead.Position - bodyPart.Position).Magnitude
+							local weightedScore = screenDist + distanceFromCenter + distanceToPlayer
+							if weightedScore < closestDistance then
+								closestDistance = weightedScore
+								closestPlayer = { player = player, bodyPart = targetBodyPartName }
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return closestPlayer
+end
+
+local function lockCameraOnPlayer(targetData)
+	stopCameraLock()
+	if IsFeatureLocked("Aimbot (RCLICK)") then return end
+	if not targetData or not targetData.player or not targetData.player.Character then return end
+	local bodyPart = targetData.player.Character:FindFirstChild(targetData.bodyPart)
+	if not bodyPart then return end
+
+	LockedPlayer = targetData.player
+	LastKnownPosition = bodyPart.Position
+
+	RunService:BindToRenderStep("JayWareLockCamera", Enum.RenderPriority.Camera.Value, function()
+		Camera = Workspace.CurrentCamera
+		if ScriptUnloaded or not AimbotEnabled or IsFeatureLocked("Aimbot (RCLICK)") or not Camera then
+			stopCameraLock()
+			return
+		end
+		if LockedPlayer and LockedPlayer.Character and isEnemyTeam(LockedPlayer) then
+			local currentBodyPart = LockedPlayer.Character:FindFirstChild(targetData.bodyPart)
+			if currentBodyPart then
+				local targetPosition = currentBodyPart.Position
+				if (targetPosition - LastKnownPosition).Magnitude > 5 then
+					stopCameraLock()
+					return
+				end
+				LastKnownPosition = targetPosition
+				Camera.CFrame = CFrame.new(Camera.CFrame.Position, targetPosition)
+				return
+			end
+		end
+		stopCameraLock()
+	end)
+end
+
+-- Character part modification toggle
+local isModificationEnabled = false
+local modificationThread = nil
+
+local function setModifiedParts(enabled)
+	local targetParts = { "RightUpperLeg", "LeftUpperLeg", "HeadHB", "HumanoidRootPart" }
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer and plr.Character then
+			for _, partName in ipairs(targetParts) do
+				local part = plr.Character:FindFirstChild(partName)
+				if part and part:IsA("BasePart") then
+					pcall(function()
+						if enabled then
+							part.CanCollide = false
+							part.Transparency = 1
+							part.Size = Vector3.new(10, 10, 10)
+						else
+							part.CanCollide = true
+							part.Transparency = 0
+							part.Size = Vector3.new(1, 1, 1)
+						end
+					end)
+				end
+			end
+		end
+	end
+end
+
+setPartModificationState = function(state)
+	if state and IsFeatureLocked("silent aim") then
+		isModificationEnabled = false
+		if modificationThread then
+			task.cancel(modificationThread)
+			modificationThread = nil
+		end
+		setModifiedParts(false)
+		NotifyLockedFeature("silent aim")
+		return
+	end
+
+	isModificationEnabled = state
+	if state then
+		if modificationThread then
+			task.cancel(modificationThread)
+			modificationThread = nil
+		end
+		modificationThread = task.spawn(function()
+			while isModificationEnabled and not ScriptUnloaded and not IsFeatureLocked("silent aim") do
+				setModifiedParts(true)
+				task.wait(1)
+			end
+			isModificationEnabled = false
+			setModifiedParts(false)
+		end)
+	else
+		if modificationThread then
+			task.cancel(modificationThread)
+			modificationThread = nil
+		end
+		setModifiedParts(false)
+	end
+end
+
+-- TriggerBot state
+local triggerBotConnection = nil
+
+setTriggerBotState = function(state)
+	if triggerBotConnection then
+		triggerBotConnection:Disconnect()
+		triggerBotConnection = nil
+	end
+	if state and not ScriptUnloaded and IsArsenalPlace() and not IsFeatureLocked("TriggerBot") then
+		triggerBotConnection = RunService.RenderStepped:Connect(function()
+			if ScriptUnloaded or not IsArsenalPlace() or IsFeatureLocked("TriggerBot") then return end
+			local mouse = LocalPlayer:GetMouse()
+			if mouse and mouse.Target and mouse.Target.Parent then
+				local targetPlayer = Players:GetPlayerFromCharacter(mouse.Target.Parent)
+					or Players:GetPlayerFromCharacter(mouse.Target.Parent.Parent)
+				if targetPlayer and targetPlayer ~= LocalPlayer and isEnemyTeam(targetPlayer) then
+					if typeof(mouse1press) == "function" and typeof(mouse1release) == "function" then
+						pcall(mouse1press)
+						task.wait()
+						pcall(mouse1release)
+					end
+				end
+			end
+		end)
+	end
+end
+
+-- ==========================================
+-- OBSIDIAN HUB BUILDER
+-- ==========================================
+local function BuildObsidianHub()
+	if HubBuilt then return end
+
+	Window = Library:CreateWindow({
+		Title = "JayWare",
+		Footer = "Jay Dev • Arsenal (286090429)",
+		NotifySide = "Right",
+		ShowCustomCursor = true
+	})
+	HubBuilt = true
+	SetHubVisible(false)
+
+	pcall(function()
+		Library:Notify({
+			Title = "Cheat successfully executed!",
+			Content = "Have fun!",
+			Duration = 3.5
+		})
+	end)
+
+	local VisualsTab = Window:AddTab("Visuals", "eye")
+	local MoveTab = Window:AddTab("Misc", "zap")
+	local AimTab = Window:AddTab("Aimbot", "crosshair")
+	local ModsTab = Window:AddTab("Gun Mods", "sliders")
+	local MenuTab = Window:AddTab("UI Settings", "settings")
+
+	local EspGroup = VisualsTab:AddLeftGroupbox("ESP", "eye")
+	EspGroup:AddToggle("BOX1", {
+		Text = "Enemy Boxes",
+		Default = false,
+		Callback = function(Value)
+			if Value and IsFeatureLocked("Enemy Boxes") then
+				espEnabled = false
+				toggleESP(false)
+				NotifyLockedFeature("Enemy Boxes")
+				return
+			end
+			espEnabled = Value
+			toggleESP(Value)
+		end
+	})
+	EspGroup:AddToggle("Tracer1", {
+		Text = "Enemy Tracers",
+		Default = false,
+		Callback = function(Value)
+			if Value and IsFeatureLocked("Enemy Tracers") then
+				drawLinesEnabled = false
+				toggleLineDrawing(false)
+				NotifyLockedFeature("Enemy Tracers")
+				return
+			end
+			drawLinesEnabled = Value
+			toggleLineDrawing(Value)
+		end
+	})
+
+	local MoveGroup = MoveTab:AddLeftGroupbox("Awesome Sauce", "zap")
+	MoveGroup:AddButton({
+		Text = "Strafe/bhop",
+		Func = function()
+			enableStrafeBhop()
+		end
+	})
+	MoveGroup:AddButton({
+		Text = "Infinite Yield",
+		Func = function()
+			loadstring(game:HttpGet("https://cdn.wearedevs.net/scripts/Infinite%20Yield.txt"))()
+		end
+	})
+	MoveGroup:AddButton({
+		Text = "NoClip(N)",
+		Func = function()
+			enableNoClipBind()
+		end
+	})
+
+	local AimbotGroup = AimTab:AddLeftGroupbox("Aimbot", "target")
+	AimbotGroup:AddToggle("AIM1", {
+		Text = "Aimbot (RCLICK)",
+		Default = false,
+		Callback = function(Value)
+			if Value and IsFeatureLocked("Aimbot (RCLICK)") then
+				AimbotEnabled = false
+				stopCameraLock()
+				NotifyLockedFeature("Aimbot (RCLICK)")
+				return
+			end
+			AimbotEnabled = Value
+			if not AimbotEnabled then
+				stopCameraLock()
+			end
+		end
+	})
+	AimbotGroup:AddToggle("PlayerPartModification", {
+		Text = "silent aim",
+		Default = false,
+		Callback = function(Value)
+			setPartModificationState(Value)
+		end
+	})
+	AimbotGroup:AddToggle("EnemyAutoClickToggle", {
+		Text = "TriggerBot",
+		Default = false,
+		Callback = function(Value)
+			if Value and IsFeatureLocked("TriggerBot") then
+				setTriggerBotState(false)
+				NotifyLockedFeature("TriggerBot")
+				return
+			end
+			setTriggerBotState(Value)
+		end
+	})
+
+	local ModsGroup = ModsTab:AddLeftGroupbox("Gun Mods", "sliders")
+	ModsGroup:AddButton({
+		Text = "Infinite ammo (arsenal)",
+		Func = function()
+			if IsFeatureLocked("Gun Mods") then NotifyLockedFeature("Gun Mods"); return end
+			local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+			if not weapons then return end
+			for _, v in ipairs(weapons:GetChildren()) do
+				for _, c in ipairs(v:GetChildren()) do
+					if typeof(getconnections) == "function" and c.Changed then
+						for _, x in ipairs(getconnections(c.Changed)) do
+							pcall(function() x:Disable() end)
+						end
+					end
+					if (c.Name == "Ammo" or c.Name == "StoredAmmo") and c:IsA("ValueBase") then
+						c.Value = 300
+					end
+				end
+			end
+		end
+	})
+	ModsGroup:AddButton({
+		Text = "Infinite range (arsenal)",
+		Func = function()
+			if IsFeatureLocked("Gun Mods") then NotifyLockedFeature("Gun Mods"); return end
+			local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+			if not weapons then return end
+			for _, v in ipairs(weapons:GetChildren()) do
+				for _, c in ipairs(v:GetChildren()) do
+					if typeof(getconnections) == "function" and c.Changed then
+						for _, x in ipairs(getconnections(c.Changed)) do
+							pcall(function() x:Disable() end)
+						end
+					end
+					if c.Name == "Range" and c:IsA("ValueBase") then
+						c.Value = 9e9
+					end
+				end
+			end
+		end
+	})
+	ModsGroup:AddButton({
+		Text = "100% accuracy (arsenal)",
+		Func = function()
+			if IsFeatureLocked("Gun Mods") then NotifyLockedFeature("Gun Mods"); return end
+			local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+			if not weapons then return end
+			local accuracyFields = {
+				AReload = true,
+				RecoilControl = true,
+				EReload = true,
+				SReload = true,
+				ReloadTime = true,
+				EquipTime = true,
+				Spread = true,
+				MaxSpread = true
+			}
+			for _, v in ipairs(weapons:GetChildren()) do
+				for _, c in ipairs(v:GetChildren()) do
+					if typeof(getconnections) == "function" and c.Changed then
+						for _, x in ipairs(getconnections(c.Changed)) do
+							pcall(function() x:Disable() end)
+						end
+					end
+					if accuracyFields[c.Name] and c:IsA("ValueBase") then
+						c.Value = 0
+					end
+				end
+			end
+		end
+	})
+	ModsGroup:AddButton({
+		Text = "fire rate (arsenal)",
+		Func = function()
+			if IsFeatureLocked("Gun Mods") then NotifyLockedFeature("Gun Mods"); return end
+			local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+			if not weapons then return end
+			for _, v in ipairs(weapons:GetChildren()) do
+				for _, c in ipairs(v:GetChildren()) do
+					if typeof(getconnections) == "function" and c.Changed then
+						for _, x in ipairs(getconnections(c.Changed)) do
+							pcall(function() x:Disable() end)
+						end
+					end
+					if (c.Name == "FireRate" or c.Name == "BFireRate") and c:IsA("ValueBase") then
+						c.Value = 0.02
+					end
+				end
+			end
+		end
+	})
+	ModsGroup:AddButton({
+		Text = "All Weapons Automatic (Arsenal)",
+		Func = function()
+			if IsFeatureLocked("Gun Mods") then NotifyLockedFeature("Gun Mods"); return end
+			local weapons = ReplicatedStorage:FindFirstChild("Weapons")
+			if not weapons then return end
+			for _, weapon in ipairs(weapons:GetChildren()) do
+				for _, child in ipairs(weapon:GetChildren()) do
+					if child:IsA("ModuleScript") then
+						pcall(function()
+							local weaponData = require(child)
+							if type(weaponData) == "table" and weaponData.Auto == false then
+								weaponData.Auto = true
+							end
+						end)
+					end
+				end
+			end
+		end
+	})
+
+	local SoundGroup = MenuTab:AddLeftGroupbox("Sound Effects", "volume-2")
+	SoundGroup:AddToggle("JayWareUISoundsToggle", {
+		Text = "Enable UI Sounds",
+		Default = true,
+		Callback = function(v)
+			UISoundsEnabled = v
+		end
+	})
+	SoundGroup:AddSlider("JayWareUISoundVol", {
+		Text = "UI Sound Volume",
+		Default = 0.45,
+		Min = 0,
+		Max = 2,
+		Rounding = 2,
+		Callback = function(v)
+			UISoundVolume = v
+			SyncSoundVolumes()
+		end
+	})
+	SoundGroup:AddButton({
+		Text = "Test UI Sound",
+		Func = function()
+			SyncSoundVolumes()
+			PlayUISound(ClickButtonSound)
+		end
+	})
+
+	pcall(function()
+		ThemeManager:SetLibrary(Library)
+		ThemeManager:ApplyToTab(MenuTab)
+	end)
+
+	-- ==========================================
+	-- STRICT OWNER-ONLY TAB (HIDDEN FROM EVERYONE ELSE)
+	-- ==========================================
+	if IS_OWNER then
+		local OwnerTab = Window:AddTab("Owner", "shield")
+		local GlobalLockGroup = OwnerTab:AddLeftGroupbox("Script Lock", "lock")
+		local FeatureLockGroup = OwnerTab:AddLeftGroupbox("Feature Lock (Patched / Bug)", "wrench")
+		local BlacklistGroup = OwnerTab:AddRightGroupbox("Executed Users & Blacklist", "users")
+
+		local SelectedFeature = FeatureNames[1]
+		local SelectedExecutorChoice = ""
+		local BlacklistInput = ""
+
+		local GlobalStatusLabel = GlobalLockGroup:AddLabel(
+			OwnerState.ScriptLocked and "Status: LOCKED (Blocked for non-owners)" or "Status: UNLOCKED",
+			true
+		)
+		local FeatureLockStatusLabel = FeatureLockGroup:AddLabel("Locked features: None", true)
+		local ExecutorListLabel = BlacklistGroup:AddLabel("No executions recorded yet.", true)
+
+		local function setLabelText(lbl, txt)
+			if not lbl then return end
+			pcall(function()
+				if typeof(lbl.SetText) == "function" then lbl:SetText(txt)
+				elseif typeof(lbl.Set) == "function" then lbl:Set(txt)
+				elseif lbl.Text ~= nil then lbl.Text = txt end
+				end
+			)
+		end
+
+		local function getExecutorChoices()
+			local choices = {}
+			for key, info in pairs(OwnerState.ExecutedUsers or {}) do
+				local uid = tonumber(info.UserId) or tonumber(key) or 0
+				if uid ~= OWNER_ID then
+					local tag = OwnerState.BlacklistedUsers[tostring(uid)] and "[BLACKLISTED] " or ""
+					table.insert(choices, string.format("%s%s (@%s) | %d", tag, info.DisplayName, info.Username, uid))
+				end
+			end
+			table.sort(choices)
+			if #choices == 0 then
+				table.insert(choices, "None")
+			end
+			return choices
+		end
+
+		local ExecutorDropdown = BlacklistGroup:AddDropdown("OwnerExecDropdown", {
+			Values = getExecutorChoices(),
+			Default = 1,
+			Multi = false,
+			Search = true,
+			Text = "Select Executor",
+			Callback = function(val)
+				SelectedExecutorChoice = tostring(val or "")
+				local idMatch = SelectedExecutorChoice:match("(%d+)%s*$")
+				if idMatch then
+					BlacklistInput = idMatch
+				end
+			end
+		})
+
+		RefreshOwnerUI = function()
+			setLabelText(
+				GlobalStatusLabel,
+				OwnerState.ScriptLocked
+					and "Status: LOCKED (SCRIPT IS LOCKED BY THE OWNER)"
+					or "Status: UNLOCKED (Open for non-blacklisted users)"
+			)
+
+			local lockedList = {}
+			for featName, isLocked in pairs(OwnerState.LockedFeatures or {}) do
+				if isLocked == true then
+					table.insert(lockedList, featName .. " [" .. tostring(OwnerState.FeatureLockReason or "PATCHED / BUG") .. "]")
+				end
+			end
+			table.sort(lockedList)
+			setLabelText(
+				FeatureLockStatusLabel,
+				#lockedList > 0 and ("Locked features:\n• " .. table.concat(lockedList, "\n• ")) or "Locked features: None"
+			)
+
+			local execRows = {}
+			for key, info in pairs(OwnerState.ExecutedUsers or {}) do
+				local uid = tonumber(info.UserId) or tonumber(key) or 0
+				local statusTag = (uid == OWNER_ID) and " [OWNER]"
+					or (OwnerState.BlacklistedUsers[tostring(uid)] and " [BLACKLISTED]" or "")
+				table.insert(execRows, string.format(
+					"%s (@%s) | ID: %d | Runs: %d%s",
+					tostring(info.DisplayName),
+					tostring(info.Username),
+					uid,
+					tonumber(info.Runs) or 1,
+					statusTag
+				))
+			end
+			table.sort(execRows)
+			setLabelText(ExecutorListLabel, #execRows > 0 and table.concat(execRows, "\n") or "No executions recorded yet.")
+
+			if ExecutorDropdown and ExecutorDropdown.SetValues then
+				pcall(function()
+					ExecutorDropdown:SetValues(getExecutorChoices())
+				end)
+			end
+		end
+
+		GlobalLockGroup:AddToggle("OwnerScriptLockToggle", {
+			Text = "Lock Script (Blocks Opening + Lock GUI)",
+			Default = OwnerState.ScriptLocked == true,
+			Callback = function(v)
+				OwnerState.ScriptLocked = (v == true)
+				SaveOwnerState(OwnerState)
+				SyncLockAndVisibility()
+				RefreshOwnerUI()
+			end
+		})
+
+		FeatureLockGroup:AddDropdown("OwnerFeatureSelect", {
+			Values = FeatureNames,
+			Default = 1,
+			Multi = false,
+			Text = "Select Feature to Lock",
+			Callback = function(val)
+				SelectedFeature = tostring(val or FeatureNames[1])
+			end
+		})
+
+		FeatureLockGroup:AddInput("OwnerFeatureReasonInput", {
+			Default = OwnerState.FeatureLockReason or "PATCHED / BUG",
+			Numeric = false,
+			Finished = false,
+			Text = "Lock Reason (e.g. PATCHED / BUG)",
+			Placeholder = "PATCHED / BUG",
+			Callback = function(txt)
+				local cleaned = tostring(txt or ""):gsub("^%s+", ""):gsub("%s+$", "")
+				OwnerState.FeatureLockReason = (#cleaned > 0) and cleaned or "PATCHED / BUG"
+				SaveOwnerState(OwnerState)
+				RefreshOwnerUI()
+			end
+		})
+
+		FeatureLockGroup:AddButton({
+			Text = "Lock Selected Feature",
+			Func = function()
+				OwnerState.LockedFeatures[SelectedFeature] = true
+				SaveOwnerState(OwnerState)
+				if SelectedFeature == "Enemy Boxes" then toggleESP(false)
+				elseif SelectedFeature == "Enemy Tracers" then toggleLineDrawing(false)
+				elseif SelectedFeature == "Aimbot (RCLICK)" then stopCameraLock()
+				elseif SelectedFeature == "silent aim" then setPartModificationState(false)
+				elseif SelectedFeature == "TriggerBot" then setTriggerBotState(false)
+				end
+				RefreshOwnerUI()
+			end
+		})
+
+		FeatureLockGroup:AddButton({
+			Text = "Unlock Selected Feature",
+			Func = function()
+				OwnerState.LockedFeatures[SelectedFeature] = nil
+				SaveOwnerState(OwnerState)
+				RefreshOwnerUI()
+			end
+		})
+
+		BlacklistGroup:AddInput("OwnerBlacklistInput", {
+			Default = "",
+			Numeric = false,
+			Finished = false,
+			Text = "User ID or Username",
+			Placeholder = "Enter UserId or Username...",
+			Callback = function(txt)
+				BlacklistInput = tostring(txt or ""):gsub("^%s+", ""):gsub("%s+$", "")
+			end
+		})
+
+		local function resolveBlacklistTarget(raw)
+			local cleaned = tostring(raw or ""):gsub("^%s+", ""):gsub("%s+$", "")
+			if cleaned == "" then return nil end
+			local numOnly = tonumber(cleaned:match("^%d+$"))
+			if numOnly then return numOnly end
+
+			for key, info in pairs(OwnerState.ExecutedUsers or {}) do
+				if tostring(info.Username):lower() == cleaned:lower()
+					or tostring(info.DisplayName):lower() == cleaned:lower() then
+					return tonumber(info.UserId) or tonumber(key)
+				end
+			end
+
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr.Name:lower() == cleaned:lower()
+					or (plr.DisplayName and plr.DisplayName:lower() == cleaned:lower()) then
+					return plr.UserId
+				end
+			end
+
+			return tonumber(cleaned:match("(%d+)%s*$"))
+		end
+
+		BlacklistGroup:AddButton({
+			Text = "Blacklist User",
+			Func = function()
+				local targetId = resolveBlacklistTarget(BlacklistInput)
+				if not targetId or targetId == OWNER_ID then return end
+				local key = tostring(targetId)
+				OwnerState.BlacklistedUsers[key] = true
+				if not OwnerState.ExecutedUsers[key] then
+					OwnerState.ExecutedUsers[key] = {
+						UserId = targetId,
+						Username = "ID_" .. key,
+						DisplayName = "User " .. key,
+						Runs = 0
+					}
+				end
+				SaveOwnerState(OwnerState)
+				SyncLockAndVisibility()
+				RefreshOwnerUI()
+			end
+		})
+
+		BlacklistGroup:AddButton({
+			Text = "Unblacklist User",
+			Func = function()
+				local targetId = resolveBlacklistTarget(BlacklistInput)
+				if not targetId or targetId == OWNER_ID then return end
+				OwnerState.BlacklistedUsers[tostring(targetId)] = nil
+				SaveOwnerState(OwnerState)
+				SyncLockAndVisibility()
+				RefreshOwnerUI()
+			end
+		})
+
+		RefreshOwnerUI()
+	end
+
+	table.insert(Connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+		if not gameProcessed and not ScriptUnloaded and input.UserInputType == Enum.UserInputType.MouseButton2 and AimbotEnabled then
+			if IsFeatureLocked("Aimbot (RCLICK)") then
+				stopCameraLock()
+				return
+			end
+			local closestPlayer = getClosestEnemyPlayerToCrosshair()
+			lockCameraOnPlayer(closestPlayer)
+		end
+	end))
+
+	table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			stopCameraLock()
+		end
+	end))
+
+	table.insert(Connections, Players.PlayerRemoving:Connect(function(player)
+		if player.Character and player.Character:FindFirstChild("PlayerBox") then
+			player.Character.PlayerBox:Destroy()
+		end
+		if LockedPlayer == player then
+			stopCameraLock()
+		end
+	end))
+
+	table.insert(Connections, RunService.Heartbeat:Connect(function()
+		if LoaderDone and not ScriptUnloaded then
+			PollHubVisibilitySound()
+		end
+	end))
+end
+
+-- ==========================================
+-- LOADER EXECUTION SEQUENCE
+-- ==========================================
+OwnerState = LoadOwnerState()
+do
+	local myKey = tostring(LocalPlayer.UserId)
+	local prev = OwnerState.ExecutedUsers[myKey]
+	OwnerState.ExecutedUsers[myKey] = {
+		UserId = LocalPlayer.UserId,
+		Username = LocalPlayer.Name,
+		DisplayName = LocalPlayer.DisplayName,
+		Runs = (prev and tonumber(prev.Runs) or 0) + 1
+	}
+	SaveOwnerState(OwnerState)
+end
+
+CreateLoaderCard()
+SetLoaderProgress(0.15, "Identifying game...", false)
+local gameTitle = GetGameTitle()
+pcall(function()
+	LoaderUI.GameLabel.Text = "Game: " .. gameTitle .. " (" .. tostring(game.PlaceId) .. ")"
+end)
+SetLoaderLine("game", "Game: " .. gameTitle .. " (" .. tostring(game.PlaceId) .. ")")
+
+SetLoaderProgress(0.35, "Checking Arsenal PlaceId (286090429)...", false)
+if not IsArsenalPlace() then
+	ScriptUnloaded = true
+	SetLoaderLine("gate", "Arsenal check: BLOCKED (only 286090429 supported)")
+	SetLoaderProgress(1, "SCRIPT ONLY SUPPORTS ARSENAL (286090429)", true)
+	task.delay(2.5, DestroyLoaderCard)
+	return
+end
+SetLoaderLine("gate", "Arsenal check: PASSED (286090429)")
+
+SetLoaderProgress(0.55, "Initializing UI sound effects...", false)
+InitUISounds()
+SetLoaderLine("audio", "UI sounds: ready")
+
+SetLoaderProgress(0.78, "Building Obsidian UI...", false)
+BuildObsidianHub()
+SetLoaderLine("hub", "Obsidian hub: ready")
+
+SetLoaderProgress(0.92, "Starting runtime loops...", false)
+SetLoaderLine("loops", "Runtime loops: active")
+
+SetLoaderProgress(1.0, "Loaded Arsenal hub successfully.", false)
+LoaderDone = true
+SyncLockAndVisibility()
+if not IsScriptBlockedForUser() then
+	LastHubVisibleState = true
+	PlayUISound(OpenHubSound)
+end
+print("Script Loaded Successfully")
+
+task.delay(0.35, function()
+	if not ScriptUnloaded then
+		DestroyLoaderCard()
+	end
+end)
